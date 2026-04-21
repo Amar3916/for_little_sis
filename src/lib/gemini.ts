@@ -2,7 +2,7 @@ import { GoogleGenAI, Type, Modality } from "@google/genai";
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 
-export async function analyzeVoice(base64Data: string, mimeType: string) {
+export async function analyzeVoice(base64Data: string, mimeType: string, forcedEmotion?: string) {
   const promptConfig = {
     responseMimeType: "application/json",
     responseSchema: {
@@ -14,7 +14,7 @@ export async function analyzeVoice(base64Data: string, mimeType: string) {
         },
         emotion: {
           type: Type.STRING,
-          description: "The detected emotion from the tone of the user's voice. Pick the closest fit from: happy, sad, angry, neutral, fear, excitement, surprise.",
+          description: "The emotion of the user.",
         },
         aiTone: {
           type: Type.STRING,
@@ -32,6 +32,8 @@ export async function analyzeVoice(base64Data: string, mimeType: string) {
       required: ["transcript", "emotion", "aiTone", "language", "reply"],
     },
     systemInstruction: `You are an advanced emotional intelligence assistant capable of analyzing voice tone.
+
+${forcedEmotion ? `CRITICAL INSTRUCTION: A Custom local ML model has explicitly detected the user's emotion as: "${forcedEmotion}". NEVER deviate from this emotion. Return this EXACT emotion string in the JSON "emotion" field.` : ''}
 
 CRITICAL RESPONSE RULES:
 * DO NOT mirror the user's negative emotion.
@@ -51,7 +53,7 @@ CRITICAL RESPONSE RULES:
     contents: {
       parts: [
         { inlineData: { data: base64Data, mimeType } },
-        { text: "Listen to this audio. First, transcribe exactly what the user said. Then, identify the language. Then, detect the emotion purely based on their tone of voice. Finally, generate a smart, helpful reply in the same language. Output as JSON." },
+        { text: `Listen to this audio. First, transcribe exactly what the user said. Then, identify the language. ${forcedEmotion ? `The emotion is ALREADY classified as "${forcedEmotion}". Use this to guide your reply.` : 'Then, detect the emotion purely based on their tone of voice.'} Finally, generate a smart, helpful reply in the same language. Output as JSON.` },
       ],
     },
     config: promptConfig,

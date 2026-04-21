@@ -4,8 +4,9 @@
  */
 
 import React, { useState, useRef } from 'react';
-import { Mic, Square, Upload, BrainCircuit, Globe, Smile, AudioLines, FileCode2, Network, Play, VolumeX, Languages, Loader2 } from 'lucide-react';
+import { Mic, Square, Upload, BrainCircuit, Globe, Smile, AudioLines, FileCode2, Network, Play, VolumeX, Languages, Loader2, Gauge } from 'lucide-react';
 import { analyzeVoice, generateSpeech, translateToEnglish } from './lib/gemini';
+import { CustomVoiceML, EMOTIONS, extractFeaturesFromBlob } from './lib/ml';
 import { cn } from './lib/utils';
 import ReactMarkdown from 'react-markdown';
 
@@ -20,11 +21,17 @@ interface ChatMessage {
 }
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<'playground' | 'docs' | 'code'>('playground');
+  const [activeTab, setActiveTab] = useState<'playground' | 'docs' | 'ml' | 'code'>('playground');
   const [recording, setRecording] = useState(false);
   const [processing, setProcessing] = useState(false);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   
+  const [mlTrainedState, setMlTrainedState] = useState(false);
+  const [mlTraining, setMlTraining] = useState(false);
+  const [mlLoss, setMlLoss] = useState(0);
+  const [mlRecordedCounts, setMlRecordedCounts] = useState<number[]>(EMOTIONS.map(() => 0));
+  const [mlActiveEmotionConfig, setMlActiveEmotionConfig] = useState<number | null>(null);
+
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [translatingIndex, setTranslatingIndex] = useState<number | null>(null);
@@ -90,8 +97,16 @@ export default function App() {
         const baseContent = matches[2];
 
         try {
+          // Check if custom ML model is trained and active!
+          let detectedEmotionPrediction: string | undefined;
+          if (CustomVoiceML.isTrained) {
+              const features = await extractFeaturesFromBlob(blob);
+              const predEmotion = await CustomVoiceML.predict(features);
+              if (predEmotion) detectedEmotionPrediction = predEmotion;
+          }
+
           // 1. Analyze voice and get reply from Gemini
-          const analysis = await analyzeVoice(baseContent, mimeType);
+          const analysis = await analyzeVoice(baseContent, mimeType, detectedEmotionPrediction);
           
           const newUserMsg: ChatMessage = {
             role: 'user',
@@ -170,6 +185,53 @@ export default function App() {
     }
   };
 
+  const recordSampleForEmotion = async (emotionIndex: number) => {
+    if (mlActiveEmotionConfig !== null) return;
+    setMlActiveEmotionConfig(emotionIndex);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const recorder = new MediaRecorder(stream);
+      const chunks: Blob[] = [];
+
+      recorder.ondataavailable = (e) => chunks.push(e.data);
+      recorder.onstop = async () => {
+         const blob = new Blob(chunks, { type: 'audio/webm' });
+         const features = await extractFeaturesFromBlob(blob);
+         CustomVoiceML.addExample(features, emotionIndex);
+         setMlRecordedCounts(CustomVoiceML.getExampleCounts());
+         setMlActiveEmotionConfig(null);
+      };
+
+      recorder.start();
+      // Record for exactly 1.5 seconds per sample
+      setTimeout(() => {
+          if (recorder.state === 'recording') {
+              recorder.stop();
+              stream.getTracks().forEach(t => t.stop());
+          }
+      }, 1500);
+
+    } catch (e) {
+      console.error(e);
+      setMlActiveEmotionConfig(null);
+    }
+  };
+
+  const trainCustomMlModel = async () => {
+     setMlTraining(true);
+     setMlTrainedState(false);
+     try {
+       await CustomVoiceML.train((epoch, loss) => {
+           setMlLoss(loss);
+       });
+       setMlTrainedState(true);
+     } catch (e) {
+       alert("Failed to train. Record at least one sample.");
+     } finally {
+       setMlTraining(false);
+     }
+  };
+
   const playBase64Pcm = async (base64Audio: string) => {
     stopAudio();
 
@@ -241,6 +303,12 @@ export default function App() {
             Architecture
           </button>
           <button
+            onClick={() => setActiveTab('ml')}
+            className={cn("px-4 py-2 rounded-md text-sm font-medium transition-colors", activeTab === 'ml' ? "bg-white/10 text-emerald-400 shadow-sm" : "text-slate-400 hover:bg-white/5")}
+          >
+            Custom ML (Train)
+          </button>
+          <button
             onClick={() => setActiveTab('code')}
             className={cn("px-4 py-2 rounded-md text-sm font-medium transition-colors", activeTab === 'code' ? "bg-white/10 text-white shadow-sm" : "text-slate-400 hover:bg-white/5")}
           >
@@ -261,6 +329,13 @@ export default function App() {
                 <p className="text-sm text-slate-400 text-center mb-8">
                   Talk into your microphone with feeling. VocalIQ will transcribe, detect your language, infer your emotion, and reply intelligently.
                 </p>
+
+                {mlTrainedState && (
+                    <div className="w-full mb-6 p-3 bg-emerald-500/10 border border-emerald-500/30 rounded-xl flex items-center justify-center gap-2">
+                        <Gauge className="w-4 h-4 text-emerald-400" />
+                        <span className="text-xs font-bold text-emerald-400 uppercase tracking-widest">Custom ML Active</span>
+                    </div>
+                )}
                 
                 <div className="relative mb-6">
                   {recording ? (
@@ -410,6 +485,95 @@ export default function App() {
           </div>
         )}
 
+        {/* ML Training Tab */}
+        {activeTab === 'ml' && (
+          <div className="md:col-span-12">
+            <div className="backdrop-blur-md bg-white/5 border border-white/10 rounded-2xl p-8 max-w-none text-slate-200 grid grid-cols-1 md:grid-cols-2 gap-8">
+               
+               <div className="flex flex-col">
+                  <div className="flex items-center gap-3 mb-6">
+                    <Gauge className="w-8 h-8 text-emerald-400" />
+                    <h2 className="text-2xl font-bold">Custom ML Engine</h2>
+                  </div>
+                  <p className="text-sm text-slate-400 leading-relaxed mb-6">
+                    Instead of relying on Gemini, you can physically train a local Neural Network array inside your browser right now using TensorFlow.js! 
+                    Hold a button to record a 1.5s voice sample expressing that emotion. Record a few samples per class, then hit Train. 
+                    <br/><br/>
+                    <em>Don't want to record? Load my synthetic acoustic baseline dataset!</em>
+                  </p>
+
+                  <div className="mb-6 flex">
+                     <button
+                       onClick={() => {
+                          CustomVoiceML.loadBaselineDataset();
+                          setMlRecordedCounts(CustomVoiceML.getExampleCounts());
+                          trainCustomMlModel();
+                       }}
+                       disabled={mlTraining}
+                       className="w-full bg-white/10 hover:bg-white/20 border border-white/20 text-white font-bold py-3 rounded-xl shadow-sm disabled:opacity-50 transition-all flex justify-center items-center text-sm"
+                     >
+                       ⚡ Auto-Train with Baseline Synthetic Dataset (Ready to Go)
+                     </button>
+                  </div>
+
+                  <div className="space-y-4 mb-8">
+                     {EMOTIONS.map((emotion, idx) => (
+                       <div key={emotion} className="flex items-center justify-between bg-white/5 border border-white/10 p-3 rounded-xl hover:bg-white/10 transition-colors">
+                          <div className="flex items-center gap-3">
+                             <div className={cn("w-2 h-2 rounded-full", mlRecordedCounts[idx] > 0 ? "bg-emerald-400" : "bg-slate-600")}></div>
+                             <span className="capitalize font-medium text-slate-200">{emotion}</span>
+                          </div>
+                          <div className="flex items-center gap-3">
+                             <span className="text-xs text-slate-500 font-mono text-right w-16">{mlRecordedCounts[idx]} samples</span>
+                             <button
+                               onClick={() => recordSampleForEmotion(idx)}
+                               disabled={mlActiveEmotionConfig !== null}
+                               className={cn(
+                                 "px-4 py-2 rounded-lg text-xs font-bold uppercase tracking-widest transition-all",
+                                 mlActiveEmotionConfig === idx ? "bg-rose-500 text-white animate-pulse" : "bg-indigo-500/20 text-indigo-400 hover:bg-indigo-500/30",
+                                 mlActiveEmotionConfig !== null && mlActiveEmotionConfig !== idx ? "opacity-50 cursor-not-allowed" : ""
+                               )}
+                             >
+                               {mlActiveEmotionConfig === idx ? "Recording..." : "Record"}
+                             </button>
+                          </div>
+                       </div>
+                     ))}
+                  </div>
+
+                  <div className="flex items-center gap-4 border-t border-white/10 pt-6">
+                     <button
+                       onClick={trainCustomMlModel}
+                       disabled={mlTraining || mlRecordedCounts.reduce((a, b) => a + b, 0) < 2}
+                       className="flex-1 bg-gradient-to-r from-emerald-500 to-teal-500 hover:opacity-90 text-white font-bold py-3 rounded-xl shadow-lg disabled:opacity-50 disabled:grayscale transition-all flex justify-center items-center"
+                     >
+                       {mlTraining ? <><Loader2 className="w-5 h-5 mr-2 animate-spin" /> Training Model...</> : "Train Neural Network"}
+                     </button>
+                     {mlTrainedState && (
+                         <div className="px-4 py-3 bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 rounded-xl text-sm font-bold uppercase tracking-wider">
+                            Model Trained & Active
+                         </div>
+                     )}
+                  </div>
+                  {mlTraining && (
+                      <div className="mt-4 flex flex-col gap-2">
+                         <div className="text-xs text-slate-400 flex justify-between"><span>Training Epochs...</span> <span>Loss: {mlLoss.toFixed(4)}</span></div>
+                         <div className="h-1 bg-white/10 rounded-full overflow-hidden">
+                            <div className="h-full bg-emerald-400 animate-pulse w-full"></div>
+                         </div>
+                      </div>
+                  )}
+
+               </div>
+
+               <div className="bg-black/30 border border-white/5 rounded-xl p-6 prose prose-invert overflow-y-auto">
+                 <MarkdownRenderer content={mlMarkdown} />
+               </div>
+
+            </div>
+          </div>
+        )}
+
         {/* Code Output Tab */}
         {activeTab === 'code' && (
           <div className="md:col-span-12">
@@ -428,6 +592,87 @@ export default function App() {
 function MarkdownRenderer({ content }: { content: string }) {
   return <ReactMarkdown>{content}</ReactMarkdown>
 }
+
+const mlMarkdown = `
+# Custom ML Training Pipeline (Python)
+
+Since browser sandboxes lack GPU acceleration and cannot securely store large 2GB+ audio datasets (like RAVDESS or CREMA-D), the actual **training** of a custom Speech Emotion Recognition (SER) model happens securely in a Python environment.
+
+Below is the complete ML pipeline export to train your own custom Neural Network for Emotion Detection from raw audio (bypassing Gemini entirely for emotion prediction).
+
+### \`train_emotion_model.py\`
+
+\`\`\`python
+import librosa
+import soundfile
+import os, glob, pickle
+import numpy as np
+from sklearn.model_selection import train_test_split
+from sklearn.neural_network import MLPClassifier
+from sklearn.metrics import accuracy_score
+
+# Extract features (mfcc, chroma, mel) from a sound file
+def extract_feature(file_name, mfcc, chroma, mel):
+    with soundfile.SoundFile(file_name) as sound_file:
+        X = sound_file.read(dtype="float32")
+        sample_rate = sound_file.samplerate
+        if chroma:
+            stft = np.abs(librosa.stft(X))
+        result = np.array([])
+        if mfcc:
+            mfccs = np.mean(librosa.feature.mfcc(y=X, sr=sample_rate, n_mfcc=40).T, axis=0)
+            result = np.hstack((result, mfccs))
+        if chroma:
+            chroma = np.mean(librosa.feature.chroma_stft(S=stft, sr=sample_rate).T, axis=0)
+            result = np.hstack((result, chroma))
+        if mel:
+            mel = np.mean(librosa.feature.melspectrogram(y=X, sr=sr=sample_rate).T, axis=0)
+            result = np.hstack((result, mel))
+    return result
+
+# Load data and extract features for each sound file (e.g., using RAVDESS Audio Dataset)
+def load_data(test_size=0.2):
+    x, y = [], []
+    for file in glob.glob("data/Actor_*/*.wav"):
+        file_name = os.path.basename(file)
+        emotion = emotions[file_name.split("-")[2]]
+        if emotion not in observed_emotions:
+            continue
+        feature = extract_feature(file, mfcc=True, chroma=True, mel=True)
+        x.append(feature)
+        y.append(emotion)
+    return train_test_split(np.array(x), y, test_size=test_size, random_state=9)
+
+# RAVDESS Dataset Mapping
+emotions = {
+  '01':'neutral', '02':'calm', '03':'happy', '04':'sad',
+  '05':'angry', '06':'fearful', '07':'disgust', '08':'surprised'
+}
+
+observed_emotions = ['calm', 'happy', 'fearful', 'sad', 'angry']
+
+print("Loading audio dataset...")
+x_train, x_test, y_train, y_test = load_data(test_size=0.25)
+
+# Initialize the Neural Network Layer (MLP Pattern)
+model = MLPClassifier(alpha=0.01, batch_size=256, epsilon=1e-08, 
+                      hidden_layer_sizes=(300,), learning_rate='adaptive', max_iter=500)
+                      
+print("Training the Custom Audio Model...")
+model.fit(x_train, y_train)
+
+y_pred = model.predict(x_test)
+accuracy = accuracy_score(y_true=y_test, y_pred=y_pred)
+print("Validation Accuracy: {:.2f}%".format(accuracy*100))
+
+# Export the trained model weights
+with open('emotion_model.pkl', 'wb') as f:
+    pickle.dump(model, f)
+print("Model saved to emotion_model.pkl")
+\`\`\`
+
+> **Next Steps:** Train this model locally, then copy the output \`emotion_model.pkl\` file into your production backend deployment! Watch how the Backend (Export) tab has updated to ingest this model.
+`;
 
 const archMarkdown = `
 # System Architecture
@@ -463,7 +708,7 @@ graph TD
 const backendMarkdown = `
 # Production Backend Server (Export)
 
-This environment restricts server-side AI execution to ensure sandbox safety. If you intend to deploy **VocalIQ** to **Google Cloud Run**, use this exact scalable \`FastAPI\` backend implementation. It features robust WebSocket audio chunk buffering and Gemini's new Real-Time emotional response layer.
+This environment restricts server-side AI execution to ensure sandbox safety. For **Production**, this updated \`FastAPI\` backend implementation dynamically loads the **Custom ML Model** you trained for Emotion Detection, and only uses Gemini for Transcript classification and Smart Replies!
 
 ### \`main.py\` (FastAPI)
 
@@ -472,132 +717,103 @@ from fastapi import FastAPI, UploadFile, File, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from google import genai
 from google.genai import types
-import json
-import os
-import base64
-import asyncio
+import json, os, base64, io, asyncio
+import pickle
+import numpy as np
+import librosa
 
-app = FastAPI(title="VocalIQ API")
+app = FastAPI(title="VocalIQ API with Custom ML")
 
-# Initialize Gemini Client
+# 1. Load Local Custom ML Engine
+# Requires the emotion_model.pkl file generated via train_emotion_model.py
+if os.path.exists('emotion_model.pkl'):
+    with open('emotion_model.pkl', 'rb') as f:
+        emotion_classifier = pickle.load(f)
+else:
+    emotion_classifier = None
+
+# 2. Initialize Gemini Client (for Transcript & Generation ONLY)
 client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
 
-SYSTEM_INSTRUCTION = """
-You are an advanced emotional intelligence assistant capable of analyzing voice tone.
+def extract_audio_features(audio_bytes):
+    # Librosa feature extraction map
+    y, sr = librosa.load(io.BytesIO(audio_bytes), sr=None)
+    mfccs = np.mean(librosa.feature.mfcc(y=y, sr=sr, n_mfcc=40).T, axis=0)
+    stft = np.abs(librosa.stft(y))
+    chroma = np.mean(librosa.feature.chroma_stft(S=stft, sr=sr).T, axis=0)
+    mel = np.mean(librosa.feature.melspectrogram(y=y, sr=sr).T, axis=0)
+    return np.hstack((mfccs, chroma, mel)).reshape(1, -1)
 
-CRITICAL RESPONSE RULES:
-* DO NOT mirror the user's negative emotion.
-* Always respond in a psychologically appropriate way:
-- If user is ANGRY: Respond calmly, de-escalate, do NOT sound angry.
-- If user is SAD: Be supportive, encouraging, and uplifting.
-- If user is FEARFUL: Be reassuring, comforting, and reduce anxiety.
-- If user is HAPPY: Match their energy and respond positively.
-- If user is NEUTRAL: Be helpful and polite.
-* Your tone must be emotionally intelligent, like a supportive human.
-* Keep responses natural and conversational.
-* Reply in the SAME LANGUAGE as the user.
-"""
+@app.post("/analyze-voice")
+async def analyze_voice(file: UploadFile = File(...)):
+    audio_bytes = await file.read()
+    
+    # ----------------------------------------------------
+    # PHASE 1: CUSTOM ML EMOTION DETECTION (Bypassing Gemini)
+    # ----------------------------------------------------
+    detected_emotion = "neutral"
+    if emotion_classifier:
+        try:
+            features = extract_audio_features(audio_bytes)
+            detected_emotion = emotion_classifier.predict(features)[0]
+        except Exception as e:
+            detected_emotion = "error_fallback"
 
-def generate_prompt_config():
-    return types.GenerateContentConfig(
+    # ----------------------------------------------------
+    # PHASE 2: SPEECH-TO-TEXT & SMART REPLY (Gemini LLM)
+    # ----------------------------------------------------
+    prompt_config = types.GenerateContentConfig(
         response_mime_type="application/json",
         response_schema={
             "type": "OBJECT",
             "properties": {
                 "transcript": {"type": "STRING"},
-                "emotion": {"type": "STRING", "enum": ["happy", "sad", "angry", "neutral", "fear"]},
                 "language": {"type": "STRING"},
+                "aiTone": {"type": "STRING"},
                 "reply": {"type": "STRING"}
             },
-            "required": ["transcript", "emotion", "language", "reply"]
+            "required": ["transcript", "language", "aiTone", "reply"]
         },
-        system_instruction=SYSTEM_INSTRUCTION
+        system_instruction=f"""
+        You are a smart conversational AI. 
+        A Custom Audio ML Model detected the user's emotion as: {detected_emotion.upper()}
+        Based strictly on this emotion:
+        - If ANGRY: Respond calmly, de-escalate.
+        - If SAD: Be supportive and uplifting.
+        - If FEARFUL: Be reassuring.
+        - If HAPPY: Match energy positively.
+        Reply in the SAME LANGUAGE as the user speaks.
+        """
     )
-
-@app.websocket("/stream-audio")
-async def websocket_audio_stream(websocket: WebSocket):
-    """
-    WebSocket endpoint for real-time audio chunk streaming.
-    Demonstrates robust buffering and connection drop handling.
-    """
-    await websocket.accept()
-    audio_buffer = bytearray()
     
-    try:
-        while True:
-            # Receive binary chunks from client
-            chunk = await websocket.receive_bytes()
-            audio_buffer.extend(chunk)
-            
-            # Application Logic trigger could go here (e.g., silence detection).
-            # For demonstration, we'll continue accumulating until the client sends a
-            # special text signal (e.g., "PROCESS") or closes the connection.
-            
-    except WebSocketDisconnect:
-        # Standard flow: Connection closes, process the buffered audio payload
-        pass
-    except Exception as e:
-        print(f"WebSocket error: {str(e)}")
-        
-    finally:
-        # Robust data integrity check before API pipeline initiation
-        if len(audio_buffer) > 0:
-            try:
-                # 1. Transcription & Sentiment processing
-                response = client.models.generate_content(
-                    model="gemini-1.5-flash",
-                    contents=[
-                        types.Part.from_bytes(data=bytes(audio_buffer), mime_type="audio/webm"),
-                        "Analyze language, transcribe text, detect tone emotion, and provide a context-aware smart reply."
-                    ],
-                    config=generate_prompt_config()
-                )
-                analysis = json.loads(response.text)
-                print(f"Processed stream: {analysis}")
-                
-            except Exception as e:
-                print(f"Failed to process buffered chunks: {str(e)}")
-
-
-@app.post("/analyze-voice")
-async def analyze_voice(file: UploadFile = File(...)):
-    """
-    HTTP Endpoint for full file audio uploads
-    Returns STT, Emotion, Language, and Semantic AI Reply
-    """
-    audio_bytes = await file.read()
-    mime_type = file.content_type
+    # Send for Semantic extraction and smart reply
+    response = client.models.generate_content(
+        model="gemini-1.5-flash",
+        contents=[
+            types.Part.from_bytes(data=audio_bytes, mime_type=file.content_type),
+            "Process audio into JSON based on configuration rules."
+        ],
+        config=prompt_config
+    )
     
-    try:
-        # Multi-modal call
-        response = client.models.generate_content(
-            model="gemini-1.5-flash",
-            contents=[
-                types.Part.from_bytes(data=audio_bytes, mime_type=mime_type),
-                "Analyze language, transcribe text, detect tone emotion, and provide a context-aware smart reply."
-            ],
-            config=generate_prompt_config()
+    analysis = json.loads(response.text)
+    analysis['emotion'] = detected_emotion # Inject our Custom ML output!
+    
+    # Generate the appropriate Voice Audio feedback via TTS
+    tts_response = client.models.generate_content(
+        model="gemini-3.1-flash-tts-preview",
+        contents=f"Speak with appropriate psychological tone: {analysis['reply']}",
+        config=types.GenerateContentConfig(
+            response_modalities=["AUDIO"],
+            speech_config={"voice_config": {"prebuilt_voice_config": {"voice_name": "Kore"}}}
         )
-        
-        analysis = json.loads(response.text)
-        
-        # Generate the TTS Response adhering to emotional intelligence rules
-        tts_response = client.models.generate_content(
-            model="gemini-3.1-flash-tts-preview",
-            contents=f"Speak with appropriate psychological tone based on rules: {analysis['reply']}",
-            config=types.GenerateContentConfig(
-                response_modalities=["AUDIO"],
-                speech_config={"voice_config": {"prebuilt_voice_config": {"voice_name": "Kore"}}}
-            )
-        )
-        
-        audio_data = tts_response.candidates[0].content.parts[0].inline_data.data
-        return JSONResponse({
-            "analysis": analysis,
-            "audio_reply_base64": base64.b64encode(audio_data).decode("utf-8")
-        })
-    except Exception as e:
-        return JSONResponse({"error": str(e)}, status_code=500)
+    )
+    
+    audio_data = tts_response.candidates[0].content.parts[0].inline_data.data
+    return JSONResponse({
+        "analysis": analysis,
+        "audio_reply_base64": base64.b64encode(audio_data).decode("utf-8")
+    })
 \`\`\`
 
 ### 🚀 Google Cloud Run Deployment Setup
@@ -609,17 +825,20 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install -r requirements.txt
 COPY . .
-# FastAPI production hook
+# Start the custom-hybrid server
 CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8080"]
 \`\`\`
 
-**2. Deploy via GCloud CLI**
-\`\`\`bash
-gcloud run deploy vocaliq-backend \\
-    --source . \\
-    --platform managed \\
-    --allow-unauthenticated \\
-    --set-env-vars="GEMINI_API_KEY=YOUR_KEY"
+**2. \`requirements.txt\`**
+\`\`\`text
+fastapi
+uvicorn
+python-multipart
+google-genai
+librosa
+soundfile
+scikit-learn
+numpy
 \`\`\`
 `;
 
